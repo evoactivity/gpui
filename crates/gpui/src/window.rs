@@ -1585,9 +1585,9 @@ pub struct Window {
     #[cfg(feature = "profiler")]
     pub(crate) window_profiler: profiler::WindowProfiler,
     last_input_modality: InputModality,
-    /// The input that last moved focus or pressed something, which decides whether focus is
-    /// shown. Unlike `last_input_modality`, moving the pointer does not change it, as with
-    /// CSS `:focus-visible`.
+    /// Whether focus is shown, as with CSS `:focus-visible`: a key press shows it, and a mouse
+    /// press that moves focus hides it. Moving the pointer, or pressing without moving focus (such
+    /// as to drag the window), leaves it alone.
     focus_visible_modality: InputModality,
     touch_gestures: TouchGestureRecognizer,
     touch_prediction_enabled: bool,
@@ -4169,10 +4169,10 @@ impl Window {
         self.modifiers
     }
 
-    /// Returns true if the last key press, click or touch was a key press. This is used for
-    /// focus-visible styling to show focus indicators only for keyboard navigation. Moving the
-    /// pointer does not change it, so a focus indicator stays while the pointer moves, as with
-    /// CSS `:focus-visible`.
+    /// Returns true if focus should be shown, as with CSS `:focus-visible`. A key press makes it
+    /// true, and a mouse press that moves focus makes it false. Moving the pointer, or pressing
+    /// without moving focus, leaves it alone. This is used for focus-visible styling to show focus
+    /// indicators only for keyboard navigation.
     pub fn last_input_was_keyboard(&self) -> bool {
         self.focus_visible_modality == InputModality::Keyboard
     }
@@ -6632,7 +6632,6 @@ impl Window {
         let old_focus_visible_modality = self.focus_visible_modality;
         self.focus_visible_modality = match &event {
             PlatformInput::KeyDown(_) => InputModality::Keyboard,
-            PlatformInput::MouseDown(_) => InputModality::Mouse,
             PlatformInput::Touch(_) => InputModality::Touch,
             _ => self.focus_visible_modality,
         };
@@ -6641,6 +6640,8 @@ impl Window {
         {
             self.refresh();
         }
+        // A mouse press hides focus only if it moves focus, which is checked once it is handled.
+        let focus_generation_before = self.focus_generation;
 
         // Handlers may set this to false by calling `stop_propagation`.
         cx.propagate_event = true;
@@ -6784,6 +6785,14 @@ impl Window {
         // Must run after the move is dispatched: the platform owns the gesture afterwards, so this
         // is the last chance for drag listeners to see the pointer leave and reset their state.
         self.promote_external_drag_to_platform(&event, cx);
+
+        if matches!(event, PlatformInput::MouseDown(_))
+            && self.focus_generation != focus_generation_before
+            && self.focus_visible_modality != InputModality::Mouse
+        {
+            self.focus_visible_modality = InputModality::Mouse;
+            self.refresh();
+        }
 
         let caused_invalidation = self.invalidator.update_count() > update_count_before;
         if caused_invalidation {
@@ -12292,75 +12301,78 @@ mod tests {
     }
 
     #[gpui::test]
-    fn test_focus_visible_survives_pointer_moves(cx: &mut TestAppContext) {
-        struct FocusVisibleView(FocusHandle);
+    fn test_focus_visible_survives_pointer_input_that_keeps_focus(cx: &mut TestAppContext) {
+        struct FocusVisibleView([FocusHandle; 2]);
 
         impl Render for FocusVisibleView {
             fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
-                div().size_full().child(
-                    div()
-                        .id("control")
-                        .track_focus(&self.0)
-                        .size(px(50.))
-                        .bg(crate::hsla(0., 0., 0., 1.))
-                        .focus_visible(|style| style.bg(crate::hsla(0., 0., 1., 1.))),
-                )
+                div()
+                    .size_full()
+                    .children(self.0.iter().enumerate().map(|(index, handle)| {
+                        div()
+                            .id(("control", index))
+                            .track_focus(handle)
+                            .absolute()
+                            .left(px(100. * index as f32))
+                            .size(px(50.))
+                            .bg(crate::hsla(0., 0., 0., 1.))
+                            .focus_visible(|style| style.bg(crate::hsla(0., 0., 1., 1.)))
+                    }))
             }
         }
 
-        let focus_handle = cx.update(|cx| cx.focus_handle());
+        let handles = cx.update(|cx| [cx.focus_handle(), cx.focus_handle()]);
         let window: AnyWindowHandle = cx
             .add_window({
-                let focus_handle = focus_handle.clone();
-                move |_, _| FocusVisibleView(focus_handle)
+                let handles = handles.clone();
+                move |_, _| FocusVisibleView(handles)
             })
             .into();
-        let dispatch_and_check_focus_visible = |input: PlatformInput, cx: &mut TestAppContext| {
+        cx.update_window(window, |_, window, cx| handles[0].focus(window, cx))
+            .expect("update window");
+        // Returns which control, if any, is drawn with its focus-visible style.
+        let dispatch = |input: PlatformInput, cx: &mut TestAppContext| {
             cx.update_window(window, |_, window, cx| {
-                focus_handle.focus(window, cx);
                 let _ = window.dispatch_event(input, cx);
                 window.draw(cx).clear(cx);
                 let quads = &window.rendered_frame.scene.quads;
-                let control = quads.first().expect("control quad");
-                control.background.solid.l == 1.
+                quads.iter().position(|quad| quad.background.solid.l == 1.)
             })
             .expect("update window")
         };
-        let key_down = PlatformInput::KeyDown(KeyDownEvent {
-            keystroke: Keystroke::parse("down").expect("valid keystroke"),
-            is_held: false,
-            prefer_character_input: false,
-        });
-        let mouse_move = |position| {
+        let key_down = || {
+            PlatformInput::KeyDown(KeyDownEvent {
+                keystroke: Keystroke::parse("down").expect("valid keystroke"),
+                is_held: false,
+                prefer_character_input: false,
+            })
+        };
+        let mouse_move = |x: f32| {
             PlatformInput::MouseMove(MouseMoveEvent {
-                position,
+                position: point(px(x), px(25.)),
                 modifiers: Default::default(),
                 pressed_button: None,
             })
         };
-
-        assert!(dispatch_and_check_focus_visible(key_down.clone(), cx));
-        // Moving the pointer, over the control or elsewhere, keeps keyboard focus visible.
-        assert!(dispatch_and_check_focus_visible(
-            mouse_move(point(px(25.), px(25.))),
-            cx
-        ));
-        assert!(dispatch_and_check_focus_visible(
-            mouse_move(point(px(200.), px(200.))),
-            cx
-        ));
-        // A click hides it, and the next key press shows it again.
-        assert!(!dispatch_and_check_focus_visible(
+        let mouse_down = |x: f32| {
             PlatformInput::MouseDown(MouseDownEvent {
                 button: MouseButton::Left,
-                position: point(px(25.), px(25.)),
+                position: point(px(x), px(25.)),
                 modifiers: Default::default(),
                 click_count: 1,
                 first_mouse: false,
-            }),
-            cx
-        ));
-        assert!(dispatch_and_check_focus_visible(key_down, cx));
+            })
+        };
+
+        assert_eq!(dispatch(key_down(), cx), Some(0));
+        // Moving the pointer, over a control or elsewhere, keeps keyboard focus visible.
+        assert_eq!(dispatch(mouse_move(125.), cx), Some(0));
+        assert_eq!(dispatch(mouse_move(300.), cx), Some(0));
+        // So does a press that doesn't move focus, such as one that starts a window drag.
+        assert_eq!(dispatch(mouse_down(300.), cx), Some(0));
+        // A press that moves focus hides it, and the next key press shows it again.
+        assert_eq!(dispatch(mouse_down(125.), cx), None);
+        assert_eq!(dispatch(key_down(), cx), Some(1));
     }
 }
 
