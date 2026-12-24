@@ -802,7 +802,7 @@ impl HitboxId {
         if window.captured_hitbox == Some(self) {
             return true;
         }
-        if window.last_input_was_keyboard() {
+        if window.keyboard_suppresses_hover() {
             return false;
         }
         self.hit_test(window)
@@ -867,7 +867,7 @@ impl Hitbox {
     /// This can return `false` even when the hitbox contains the mouse, if a hitbox in front of
     /// this sets `HitboxBehavior::BlockMouse` (`InteractiveElement::occlude`) or
     /// `HitboxBehavior::BlockMouseExceptScroll` (`InteractiveElement::block_mouse_except_scroll`),
-    /// or if the current input modality is keyboard (see [`Window::last_input_was_keyboard`]).
+    /// or if a key was pressed since the pointer last moved.
     ///
     /// Handling of `ScrollEvent` should typically use `should_handle_scroll` instead.
     /// Concretely, this is due to use-cases like overlays that cause the elements under to be
@@ -1585,6 +1585,10 @@ pub struct Window {
     #[cfg(feature = "profiler")]
     pub(crate) window_profiler: profiler::WindowProfiler,
     last_input_modality: InputModality,
+    /// The input that last moved focus or pressed something, which decides whether focus is
+    /// shown. Unlike `last_input_modality`, moving the pointer does not change it, as with
+    /// CSS `:focus-visible`.
+    focus_visible_modality: InputModality,
     touch_gestures: TouchGestureRecognizer,
     touch_prediction_enabled: bool,
     long_press_timer: Option<Task<()>>,
@@ -2784,6 +2788,7 @@ impl Window {
             #[cfg(feature = "profiler")]
             window_profiler: profiler::WindowProfiler::new(handle.window_id())?,
             last_input_modality: InputModality::Mouse,
+            focus_visible_modality: InputModality::Mouse,
             touch_gestures: TouchGestureRecognizer::new(
                 cx.platform
                     .gestures()
@@ -4164,9 +4169,17 @@ impl Window {
         self.modifiers
     }
 
-    /// Returns true if the last input event was keyboard-based (key press, tab navigation, etc.)
-    /// This is used for focus-visible styling to show focus indicators only for keyboard navigation.
+    /// Returns true if the last key press, click or touch was a key press. This is used for
+    /// focus-visible styling to show focus indicators only for keyboard navigation. Moving the
+    /// pointer does not change it, so a focus indicator stays while the pointer moves, as with
+    /// CSS `:focus-visible`.
     pub fn last_input_was_keyboard(&self) -> bool {
+        self.focus_visible_modality == InputModality::Keyboard
+    }
+
+    /// Returns true if a key was pressed after the pointer last moved. Hover is suppressed then
+    /// so that keyboard navigation doesn't highlight the item under a still pointer.
+    pub(crate) fn keyboard_suppresses_hover(&self) -> bool {
         self.last_input_modality == InputModality::Keyboard
     }
 
@@ -6616,7 +6629,16 @@ impl Window {
             PlatformInput::Touch(_) => InputModality::Touch,
             _ => self.last_input_modality,
         };
-        if self.last_input_modality != old_modality {
+        let old_focus_visible_modality = self.focus_visible_modality;
+        self.focus_visible_modality = match &event {
+            PlatformInput::KeyDown(_) => InputModality::Keyboard,
+            PlatformInput::MouseDown(_) => InputModality::Mouse,
+            PlatformInput::Touch(_) => InputModality::Touch,
+            _ => self.focus_visible_modality,
+        };
+        if self.last_input_modality != old_modality
+            || self.focus_visible_modality != old_focus_visible_modality
+        {
             self.refresh();
         }
 
@@ -7515,7 +7537,7 @@ impl Window {
 
         if !cx.propagate_event
             && cx.cursor_hide_mode == CursorHideMode::OnTypingAndAction
-            && self.last_input_was_keyboard()
+            && self.keyboard_suppresses_hover()
         {
             cx.platform.hide_cursor_until_mouse_moves();
         }
@@ -12267,6 +12289,78 @@ mod tests {
             .map(|_| image::Frame::new(image::RgbaImage::new(width, height)))
             .collect::<SmallVec<[image::Frame; 1]>>();
         Arc::new(RenderImage::new(frames))
+    }
+
+    #[gpui::test]
+    fn test_focus_visible_survives_pointer_moves(cx: &mut TestAppContext) {
+        struct FocusVisibleView(FocusHandle);
+
+        impl Render for FocusVisibleView {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                div().size_full().child(
+                    div()
+                        .id("control")
+                        .track_focus(&self.0)
+                        .size(px(50.))
+                        .bg(crate::hsla(0., 0., 0., 1.))
+                        .focus_visible(|style| style.bg(crate::hsla(0., 0., 1., 1.))),
+                )
+            }
+        }
+
+        let focus_handle = cx.update(|cx| cx.focus_handle());
+        let window: AnyWindowHandle = cx
+            .add_window({
+                let focus_handle = focus_handle.clone();
+                move |_, _| FocusVisibleView(focus_handle)
+            })
+            .into();
+        let dispatch_and_check_focus_visible = |input: PlatformInput, cx: &mut TestAppContext| {
+            cx.update_window(window, |_, window, cx| {
+                focus_handle.focus(window, cx);
+                let _ = window.dispatch_event(input, cx);
+                window.draw(cx).clear(cx);
+                let quads = &window.rendered_frame.scene.quads;
+                let control = quads.first().expect("control quad");
+                control.background.solid.l == 1.
+            })
+            .expect("update window")
+        };
+        let key_down = PlatformInput::KeyDown(KeyDownEvent {
+            keystroke: Keystroke::parse("down").expect("valid keystroke"),
+            is_held: false,
+            prefer_character_input: false,
+        });
+        let mouse_move = |position| {
+            PlatformInput::MouseMove(MouseMoveEvent {
+                position,
+                modifiers: Default::default(),
+                pressed_button: None,
+            })
+        };
+
+        assert!(dispatch_and_check_focus_visible(key_down.clone(), cx));
+        // Moving the pointer, over the control or elsewhere, keeps keyboard focus visible.
+        assert!(dispatch_and_check_focus_visible(
+            mouse_move(point(px(25.), px(25.))),
+            cx
+        ));
+        assert!(dispatch_and_check_focus_visible(
+            mouse_move(point(px(200.), px(200.))),
+            cx
+        ));
+        // A click hides it, and the next key press shows it again.
+        assert!(!dispatch_and_check_focus_visible(
+            PlatformInput::MouseDown(MouseDownEvent {
+                button: MouseButton::Left,
+                position: point(px(25.), px(25.)),
+                modifiers: Default::default(),
+                click_count: 1,
+                first_mouse: false,
+            }),
+            cx
+        ));
+        assert!(dispatch_and_check_focus_visible(key_down, cx));
     }
 }
 
