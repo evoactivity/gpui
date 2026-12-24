@@ -3773,7 +3773,9 @@ extern "C" fn step(view: *mut c_void) {
 /// and returns true. `display_layer` then draws it and presents it in the same
 /// Core Animation transaction as the new window size, so every frame matches
 /// the window's size. Drawing here instead would present the frame on its own,
-/// where it could show at a size the window no longer has, stretched to fit.
+/// where it could show at a size the window no longer has. The view pins such a
+/// frame to its top left, so when the left or top edge moves, the content would
+/// jump sideways or up and down for a frame.
 fn defer_to_live_resize(state: &MacWindowState) -> bool {
     // SAFETY: `native_view` is the window's live `GPUIView`, an `NSView`, and
     // this runs on the main thread like every display link callback.
