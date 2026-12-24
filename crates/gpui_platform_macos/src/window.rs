@@ -3737,6 +3737,9 @@ extern "C" fn step(view: *mut c_void) {
     let view = view as *mut AnyObject;
     let window_state = unsafe { get_window_state(&*view) };
     let mut lock = window_state.lock();
+    if defer_to_live_resize(&lock) {
+        return;
+    }
 
     if let Some(mut callback) = lock.request_frame_callback.take() {
         let signal = match &lock.frame_source {
@@ -3758,9 +3761,28 @@ extern "C" fn step(view: *mut c_void) {
     }
 }
 
+/// While the user resizes the window, leaves drawing to AppKit's display pass,
+/// which `display_layer` presents in the same Core Animation transaction as the
+/// new window size. A frame drawn from the display link in between is presented
+/// on its own, so it can appear at a size the window no longer has, stretched
+/// to fit. Returns whether the frame was handed to the display pass.
+fn defer_to_live_resize(state: &MacWindowState) -> bool {
+    // SAFETY: `native_view` is the window's live `GPUIView`, an `NSView`, and
+    // this runs on the main thread like every display link callback.
+    let view = unsafe { state.native_view.cast::<NSView>().as_ref() };
+    if !view.inLiveResize() {
+        return false;
+    }
+    view.setNeedsDisplay(true);
+    true
+}
+
 fn display_link_frame(window_state: &Rc<Mutex<MacWindowState>>) {
     let signal_at = PlatformFrameSignal::capture(gpui_scheduler::Instant::now);
     let mut lock = window_state.lock();
+    if defer_to_live_resize(&lock) {
+        return;
+    }
     let FrameSource::View(frames) = &lock.frame_source else {
         return;
     };
@@ -3787,6 +3809,9 @@ fn draw_after_input(this: &AnyObject) {
     let signal_at = PlatformFrameSignal::capture(gpui_scheduler::Instant::now);
     let window_state = unsafe { get_window_state(this) };
     let mut lock = window_state.lock();
+    if defer_to_live_resize(&lock) {
+        return;
+    }
     let FrameSource::View(view_link) = &lock.frame_source else {
         return;
     };
