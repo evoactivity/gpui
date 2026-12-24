@@ -3761,11 +3761,11 @@ extern "C" fn step(view: *mut c_void) {
     }
 }
 
-/// While the user resizes the window, leaves drawing to AppKit's display pass,
-/// which `display_layer` presents in the same Core Animation transaction as the
-/// new window size. A frame drawn from the display link in between is presented
-/// on its own, so it can appear at a size the window no longer has, stretched
-/// to fit. Returns whether the frame was handed to the display pass.
+/// While the user resizes the window, hands the frame to AppKit's display pass
+/// and returns true. `display_layer` then draws it and presents it in the same
+/// Core Animation transaction as the new window size, so every frame matches
+/// the window's size. Drawing here instead would present the frame on its own,
+/// where it could show at a size the window no longer has, stretched to fit.
 fn defer_to_live_resize(state: &MacWindowState) -> bool {
     // SAFETY: `native_view` is the window's live `GPUIView`, an `NSView`, and
     // this runs on the main thread like every display link callback.
